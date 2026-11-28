@@ -1,8 +1,36 @@
 # Meteo Montagne & Paesi (WordPress)
 
-Servizio Docker con pannello FastAPI sulla porta **8124**. Legge le previsioni
-Open-Meteo per Milano, Bergamo, Brescia, Mantova e Sondrio e pubblica ogni mattina
-un articolo su WordPress nella categoria Meteo (2496).
+Servizio Docker con pannello FastAPI sulla porta **8124**. Ogni mattina (07:00) legge le
+previsioni Open-Meteo e pubblica su WordPress, nella categoria Meteo (2496), l'articolo
+"Meteo Lombardia – {data}".
+
+## Contenuto dell'articolo
+
+Il bollettino è centrato sulle nostre valli (modulo `previsioni.py`):
+
+- **apertura**: due o tre frasi su dove piove o nevica e quando, nebbia, temperature a
+  Clusone e Breno, zero termico, neve e raffiche forti. È anche il riassunto (excerpt)
+  usato da feed, Telegram e social;
+- **infografica 1600 × 900** con 12 schede: Clusone, Albino, Trescore Balneario, Lovere,
+  Schilpario, San Pellegrino Terme, Darfo Boario Terme, Breno, Edolo, Ponte di Legno,
+  Passo della Presolana e Passo del Tonale;
+- **tabelle per zona** (valli bergamasche, Valle Camonica, in quota, capoluoghi) con il tempo
+  di mattina (6–12), pomeriggio (12–18) e sera (18–24), minime/massime e pioggia o neve;
+- alba e tramonto a Clusone e una riga di previsione per **domani**.
+
+Le descrizioni si calcolano dai dati **orari** e la pioggia si annuncia solo se i
+millimetri previsti dalle 6 in poi ci sono davvero. Il "codice del giorno" di Open-Meteo
+indica l'evento peggiore anche di una sola ora: è il motivo per cui in passato
+uscivano frasi come "rovesci… nessuna pioggia significativa".
+
+Località e gruppi si modificano nelle liste `LOCALITA` e `GRUPPI` di `previsioni.py`.
+
+Variabili facoltative:
+
+| Variabile | Default | Effetto |
+| --- | --- | --- |
+| `INFOGRAFICA_IN_EVIDENZA` | `0` | `1` = l'infografica diventa l'immagine in evidenza (social) al posto della copertina del pannello |
+| `FONT_REGULAR_PATH` | DejaVuSans | Carattere normale dell'infografica |
 
 ## Immagine e scritte dal pannello
 
@@ -67,4 +95,5 @@ python -m pytest -q
 ```
 
 I test verificano rendering, salvataggio/ricaricamento, convalida dei file e delle
-impostazioni e invio WordPress simulato; non pubblicano articoli reali.
+impostazioni, le previsioni per fasce orarie (`tests/test_previsioni.py`) e l'invio
+WordPress simulato con infografica (`tests/test_pubblicazione.py`); non pubblicano articoli reali.

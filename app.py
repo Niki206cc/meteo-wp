@@ -2,9 +2,10 @@ import os
 import threading
 import tempfile
 import time
+from io import BytesIO
 from dataclasses import dataclass, asdict
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 import requests
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -15,6 +16,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from cover import CoverSettings, CoverStore, MAX_BYTES, TZ, date_values
+import previsioni
 
 
 # ======================
@@ -38,38 +40,12 @@ FONT_PATH = os.getenv(
     "FONT_PATH",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 )
-
-CITTA: Dict[str, tuple] = {
-    "Milano": (45.4642, 9.19),
-    "Bergamo": (45.6983, 9.6773),
-    "Brescia": (45.5416, 10.2118),
-    "Mantova": (45.1564, 10.7914),
-    "Sondrio": (46.1699, 9.8787),
-}
-
-descrizioni = {
-    0: ("cieli sereni", "https://img.icons8.com/color/48/000000/sun.png"),
-    1: ("poche nuvole", "https://img.icons8.com/color/48/000000/partly-cloudy-day.png"),
-    2: ("variabile", "https://img.icons8.com/color/48/000000/cloud.png"),
-    3: ("cielo coperto", "https://img.icons8.com/color/48/000000/clouds.png"),
-    45: ("nebbie", "https://img.icons8.com/color/48/000000/fog-day.png"),
-    48: ("nebbie con brina", "https://img.icons8.com/color/48/000000/fog-day.png"),
-    51: ("pioviggini", "https://img.icons8.com/color/48/000000/light-rain.png"),
-    53: ("pioviggini", "https://img.icons8.com/color/48/000000/light-rain.png"),
-    55: ("pioviggini intense", "https://img.icons8.com/color/48/000000/light-rain.png"),
-    61: ("piogge", "https://img.icons8.com/color/48/000000/rain.png"),
-    63: ("piogge", "https://img.icons8.com/color/48/000000/rain.png"),
-    65: ("piogge intense", "https://img.icons8.com/color/48/000000/rain.png"),
-    71: ("nevicate", "https://img.icons8.com/color/48/000000/snow.png"),
-    73: ("nevicate", "https://img.icons8.com/color/48/000000/snow.png"),
-    75: ("nevicate intense", "https://img.icons8.com/color/48/000000/snow.png"),
-    80: ("rovesci", "https://img.icons8.com/color/48/000000/rain.png"),
-    81: ("rovesci", "https://img.icons8.com/color/48/000000/rain.png"),
-    82: ("forti rovesci", "https://img.icons8.com/color/48/000000/rain.png"),
-    95: ("temporali", "https://img.icons8.com/color/48/000000/storm.png"),
-    96: ("temporali con grandine", "https://img.icons8.com/color/48/000000/storm.png"),
-    99: ("forti temporali con grandine", "https://img.icons8.com/color/48/000000/storm.png"),
-}
+FONT_REGULAR_PATH = os.getenv(
+    "FONT_REGULAR_PATH",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+)
+# 1 = usa l'infografica delle valli come immagine in evidenza (social) al posto della copertina
+INFOGRAFICA_IN_EVIDENZA = os.getenv("INFOGRAFICA_IN_EVIDENZA", "0") == "1"
 
 giorni_it = ["Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato", "Domenica"]
 mesi_it = [
@@ -136,93 +112,67 @@ def richiesta_open_meteo(params: dict) -> requests.Response:
     )
 
 
-def fetch_meteo_oggi() -> List[dict]:
-    nomi = list(CITTA.keys())
-    latitudini = ",".join(str(CITTA[nome][0]) for nome in nomi)
-    longitudini = ",".join(str(CITTA[nome][1]) for nome in nomi)
-
-    params = {
-        "latitude": latitudini,
-        "longitude": longitudini,
-        "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum,weather_code",
-        "timezone": "Europe/Rome",
-        "forecast_days": 1,
-    }
-
-    response = richiesta_open_meteo(params)
-    payload = response.json()
-    risultati = payload if isinstance(payload, list) else [payload]
-
-    if len(risultati) != len(nomi):
-        raise RuntimeError(
-            f"Open-Meteo ha restituito {len(risultati)} località invece di {len(nomi)}."
-        )
-
-    meteo_citta = []
-    for nome, dati in zip(nomi, risultati):
-        daily = dati.get("daily", {})
-        try:
-            t_min = float(daily["temperature_2m_min"][0])
-            t_max = float(daily["temperature_2m_max"][0])
-            pioggia = float(daily["precipitation_sum"][0] or 0)
-            wcode = int(daily["weather_code"][0])
-        except (KeyError, IndexError, TypeError, ValueError) as errore:
-            raise RuntimeError(f"Dati meteo non validi per {nome}: {errore}") from errore
-
-        descr, icona = descrizioni.get(
-            wcode,
-            ("tempo variabile", "https://img.icons8.com/color/48/000000/cloud.png"),
-        )
-        meteo_citta.append({
-            "nome": nome,
-            "t_min": t_min,
-            "t_max": t_max,
-            "pioggia": pioggia,
-            "descrizione": descr,
-            "icona": icona,
-        })
-
-    return meteo_citta
+def fetch_meteo_oggi() -> "previsioni.Previsioni":
+    """Previsioni di oggi e domani per valli, passi e capoluoghi (una sola chiamata)."""
+    response = richiesta_open_meteo(previsioni.parametri_api())
+    return previsioni.parse(response.json(), datetime.now(TZ))
 
 
-def build_testo_html(oggi_data: str, meteo_citta: List[dict]) -> str:
-    testo = f"<p>Previsioni meteo per la {REGIONE} per la giornata di {oggi_data}.</p>\n"
-    for c in meteo_citta:
-        testo += (
-            f"<p><strong>{c['nome']}:</strong> {c['descrizione']} con temperature "
-            f"tra {c['t_min']:.1f}° e {c['t_max']:.1f}°."
-        )
-        if c["pioggia"] > 0.5:
-            testo += f" Precipitazioni circa {c['pioggia']:.1f} mm."
-        else:
-            testo += " Nessuna pioggia significativa."
-        testo += f"<br><img src='{c['icona']}' alt='Meteo {c['nome']}' style='width:32px;height:32px;'></p>\n"
-    return testo
+def _ha_dati(prev) -> bool:
+    return bool(getattr(prev, "localita", None))
 
 
-def publish_to_wordpress(titolo: str, testo_html: str, immagine_path: str) -> Optional[str]:
+def _carica_media(media_endpoint: str, nome: str, stream, extra: Optional[dict] = None) -> dict:
+    res = requests.post(
+        media_endpoint,
+        auth=(WP_USER, WP_APP_PASSWORD),
+        files={"file": (nome, stream, "image/jpeg")},
+        data=extra or None,
+        timeout=60,
+    )
+    res.raise_for_status()
+    return res.json()
+
+
+def publish_to_wordpress(titolo: str, prev, immagine_path: str,
+                         infografica: Optional[bytes] = None) -> Optional[str]:
     if not WP_USER or not WP_APP_PASSWORD:
         raise RuntimeError("Credenziali WordPress mancanti (WP_USER/WP_APP_PASSWORD).")
 
     media_endpoint = WP_URL.replace("/posts", "/media")
     with open(immagine_path, "rb") as f:
-        files = {"file": (os.path.basename(immagine_path), f, "image/jpeg")}
-        res_upload = requests.post(
-            media_endpoint,
-            auth=(WP_USER, WP_APP_PASSWORD),
-            files=files,
-            timeout=60,
-        )
-        res_upload.raise_for_status()
-        media_id = res_upload.json()["id"]
+        media_id = _carica_media(media_endpoint, os.path.basename(immagine_path), f)["id"]
+
+    info_url = None
+    if infografica:
+        try:
+            giorno = prev.data.strftime("%Y-%m-%d")
+            info = _carica_media(
+                media_endpoint, f"meteo-valli-{giorno}.jpg", BytesIO(infografica),
+                {"alt_text": f"Previsioni meteo nelle valli bergamasche e bresciane, {previsioni.data_estesa(prev.data)}"},
+            )
+            info_url = info.get("source_url")
+            if INFOGRAFICA_IN_EVIDENZA and info.get("id"):
+                media_id = info["id"]
+        except (requests.RequestException, KeyError, ValueError):
+            info_url = None  # l'articolo esce comunque, senza infografica
+
+    if _ha_dati(prev):
+        contenuto = previsioni.build_html(prev, info_url)
+        riassunto = previsioni.sintesi(prev)
+    else:
+        contenuto = f"<p>Previsioni meteo per la {REGIONE}.</p>"
+        riassunto = ""
 
     post = {
         "title": titolo,
         "status": "publish",
-        "content": testo_html,
+        "content": contenuto,
         "featured_media": media_id,
         "categories": [WP_CATEGORY_ID],
     }
+    if riassunto:
+        post["excerpt"] = riassunto
     res_post = requests.post(
         WP_URL,
         auth=(WP_USER, WP_APP_PASSWORD),
@@ -253,12 +203,17 @@ def run_job():
         oggi_data = f"{giorno} {oggi.day} {mese} {oggi.year}"
         titolo = f"Meteo Lombardia – {oggi_data}"
 
-        meteo_citta = fetch_meteo_oggi()
-        testo_html = build_testo_html(oggi_data, meteo_citta)
+        prev = fetch_meteo_oggi()
         img_path = crea_immagine_con_titolo(values=date_values(oggi, REGIONE))
+        info_jpg = None
+        if _ha_dati(prev):
+            try:
+                info_jpg = previsioni.infografica(prev, FONT_PATH, FONT_REGULAR_PATH)
+            except (OSError, ValueError):
+                info_jpg = None
 
         try:
-            post_url = publish_to_wordpress(titolo, testo_html, img_path)
+            post_url = publish_to_wordpress(titolo, prev, img_path, info_jpg)
         finally:
             try:
                 if os.path.exists(img_path):
@@ -267,7 +222,7 @@ def run_job():
                 pass
 
         with lock:
-            last_meteo = meteo_citta
+            last_meteo = previsioni.riepilogo_pannello(prev) if _ha_dati(prev) else []
             status.last_run = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
             status.last_post_url = post_url
 
